@@ -2,6 +2,133 @@
 
 The harness keeps projects, linked repos, work items and their stage history in one DynamoDB table (single-table design). This page describes the keys, the attributes and the access patterns. The domain code that reads and writes the table is the `harness_core` package in [`infra-cdk/lambdas/harness-core`](../infra-cdk/lambdas/harness-core). Use it rather than reading or writing the table directly, because it enforces the stage machine and the version checks.
 
+## Data map
+
+### Entities and relationships
+
+A project has repos and work items. Each work item has a history of stage events. The history starts with the event written when the item is created. In this diagram, `PK` and `FK` mark logical identifiers and references. They aren't the table's `PK` attribute, which the next diagram shows.
+
+```mermaid
+erDiagram
+    PROJECT ||--o{ REPO : "links"
+    PROJECT ||--o{ WORK_ITEM : "contains"
+    WORK_ITEM ||--|{ STAGE_EVENT : "history"
+
+    PROJECT {
+        string projectId PK "ULID"
+        string name "1-200 chars"
+        string description
+        map createdBy "Principal"
+        string createdAt
+        string updatedAt
+    }
+    REPO {
+        string repoId PK "ULID"
+        string projectId FK
+        string provider "github or gitlab"
+        string owner
+        string name
+        string defaultBranch "default main"
+        string url "derived"
+        map createdBy "Principal"
+        string createdAt
+    }
+    WORK_ITEM {
+        string itemId PK "ULID"
+        string projectId FK
+        string type "feature or bug"
+        string title
+        string description
+        string stage "changes only via transition"
+        map owner "Principal, optional"
+        string blockedOn "optional"
+        map createdBy "Principal"
+        string createdAt
+        string lastActivityAt
+        number version "optimistic lock"
+    }
+    STAGE_EVENT {
+        string eventId PK "ULID"
+        string itemId FK
+        string projectId FK
+        string from "absent on create"
+        string to
+        map actor "Principal"
+        string reason "required going back"
+        number itemVersion "version after move"
+        string at
+    }
+```
+
+### How the entities sit in the table
+
+Everything is in one table. A project's partition holds the project row, its repos and its work items, so one query returns the whole board. Each work item's history is in a partition of its own, keyed by item ID. `GSI1` collects every project under one key so they can be listed by name.
+
+```mermaid
+flowchart LR
+    subgraph TABLE["Table: stack-harness"]
+        direction TB
+        subgraph PP["PK = PROJECT‹projectId›"]
+            direction TB
+            META["SK = META<br/><b>Project</b>"]
+            REPO1["SK = REPO‹repoId›<br/><b>Repo</b>"]
+            ITEM1["SK = ITEM‹itemId›<br/><b>Work item</b>"]
+        end
+        subgraph IP["PK = ITEM‹itemId›"]
+            direction TB
+            EV2["SK = EVENT‹at›‹eventId›<br/><b>Stage event</b> (newest)"]
+            EV1["SK = EVENT‹at›‹eventId›<br/><b>Stage event</b> (created)"]
+        end
+    end
+
+    subgraph GSI["GSI1"]
+        GP["GSI1PK = PROJECTS<br/>GSI1SK = ‹lower name›‹projectId›"]
+    end
+
+    META -. "projected into" .-> GP
+    ITEM1 -- "history in" --> IP
+```
+
+In the real keys, the parts are separated by `#`, for example `PROJECT#01JD…`, `EVENT#2026-01-02T03:04:05.678Z#01JD…` and `payments#01JD…`. The diagram leaves the `#` out because Mermaid treats it as a special character.
+
+### Example rows
+
+These are the rows for the M0 demo: project "Payments" with two linked repos and one feature that has moved to Requirements. IDs are shortened.
+
+| PK | SK | entity | Other attributes |
+|---|---|---|---|
+| `PROJECT#01JPAY` | `META` | project | `name=Payments`, `GSI1PK=PROJECTS`, `GSI1SK=payments#01JPAY` |
+| `PROJECT#01JPAY` | `REPO#01JR1` | repo | `provider=github`, `owner=org`, `name=payments-api`, `defaultBranch=main` |
+| `PROJECT#01JPAY` | `REPO#01JR2` | repo | `provider=github`, `owner=org`, `name=payments-web`, `defaultBranch=main` |
+| `PROJECT#01JPAY` | `ITEM#01JF1` | item | `type=feature`, `title=Refunds`, `stage=requirements`, `version=2` |
+| `PROJECT#01JPAY` | `ITEM#01JB1` | item | `type=bug`, `title=Rounding error`, `stage=ideation`, `version=1` |
+| `ITEM#01JF1` | `EVENT#2026-01-02T10:00:00.000Z#01JE1` | stage_event | `to=ideation`, `reason=Created`, `itemVersion=1` |
+| `ITEM#01JF1` | `EVENT#2026-01-02T10:05:00.000Z#01JE2` | stage_event | `from=ideation`, `to=requirements`, `itemVersion=2` |
+| `ITEM#01JB1` | `EVENT#2026-01-02T10:01:00.000Z#01JE3` | stage_event | `to=ideation`, `reason=Created`, `itemVersion=1` |
+
+- The board reads rows 4 and 5 with one query on `PK=PROJECT#01JPAY` (`begins_with(SK, "ITEM#")`).
+- The feature's history reads rows 6 and 7 with one query on `PK=ITEM#01JF1`, in reverse order so the newest comes first.
+
+### Stage flow
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> ideation : create
+    ideation --> requirements : no gate
+    requirements --> feasibility : gate requirements
+    feasibility --> breakdown : gate feasibility
+    breakdown --> execution : gate breakdown
+    execution --> done : gate acceptance
+    done --> [*]
+    note right of done
+        Any stage can move back to an earlier
+        stage, as long as a reason is given.
+        In M0 every gated move returns
+        409 GATE_REQUIRED.
+    end note
+```
+
 ## Table
 
 | Setting | Value |
