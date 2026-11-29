@@ -14,7 +14,7 @@ they do not depend on each other.
 
 | | **MCP Registry Discovery** (this doc) | **[Dynamic MCP Servers](MCP_SERVERS.md)** |
 |---|---|---|
-| Source of servers | An AWS Agent Registry, queried at **runtime** | A catalog you declare at **deploy time** in `config.yaml` / `tfvars` |
+| Source of servers | An AWS Agent Registry, queried at **runtime** | A catalog you declare at **deploy time** in `config.yaml` |
 | How servers connect | Direct Strands `MCPClient`s on the agent | AgentCore **Gateway targets** |
 | Per-user on/off | No (agent-wide) | Yes (DynamoDB-backed preferences + settings UI) |
 | Extra infrastructure | One IAM statement + two env vars | DynamoDB table, `mcp-prefs` Lambda, API routes, frontend dialog |
@@ -59,17 +59,6 @@ backend:
 
 Deploy with `cdk deploy`.
 
-### Terraform (`terraform.tfvars`)
-
-```hcl
-mcp_registry = {
-  enabled     = true
-  registry_id = "arn:aws:agent-registry:us-east-1:123456789012:registry/my-registry"
-}
-```
-
-Deploy with `terraform apply`.
-
 ## Configuration Reference
 
 | Field | Required | Default | Description |
@@ -78,7 +67,7 @@ Deploy with `terraform apply`.
 | `registry_id` | When enabled | `""` | ARN or id of the AWS Agent Registry. A full ARN scopes the IAM grant to that registry; a bare id falls back to the account/region `registry/*` wildcard. |
 
 Validation is **fail-loud**: enabling the feature without a `registry_id` fails
-at synth/plan time (CDK `config-manager` and the Terraform variable validation).
+at synth time (CDK `config-manager`).
 
 ## Environment Variables (set by the infrastructure)
 
@@ -167,4 +156,3 @@ the agent as `registry_<slug>_<tool_name>`.
 - `patterns/strands-single-agent/tools/mcp_registry.py` — discovery + client builder
 - `patterns/strands-single-agent/basic_agent.py` — wires discovered clients into the agent
 - `infra-cdk/lib/utils/config-manager.ts`, `infra-cdk/lib/backend-construct.ts`, `infra-cdk/config.yaml` — CDK config, IAM, env
-- `infra-terraform/modules/backend/{variables,runtime}.tf`, `infra-terraform/{variables,main}.tf`, `terraform.tfvars.example` — Terraform parity
