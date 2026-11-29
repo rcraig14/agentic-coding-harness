@@ -8,6 +8,10 @@ FAST is designed with security and vibe-codability as primary tenets. Best pract
 
 With FAST as a starting point and development framework, delivery scientists and engineers will accelerate their development process and deliver production quality AgentCore code following architecture and security best practices without having to learn any frontend or infrastructure code.
 
+## Where This Is Going
+
+This repository is evolving into an **agentic harness for tracking and driving development work across the whole SDLC**: a product management tool reimagined for an AI world. You point it at a project (one or many repos). A developer or product user talks with an agent to lock down product requirements, a feasibility agent checks the plan against the code, a developer signs off on a breakdown into small user stories, and agents implement and deploy those stories one safe change at a time. Every work item's stage stays visible the whole way through. See [docs/VISION.md](docs/VISION.md) for the full direction and [docs/ROADMAP.md](docs/ROADMAP.md) for how the work is broken down.
+
 ## FAST Baseline System
 
 FAST comes deployable out-of-the-box with a fully functioning, full-stack application. This application represents starts as a basic multi-turn chat agent where the backend agent has access to tools. **Do not let this deter you, even if your use case is entirely different! If your application requires AgentCore, customizing FAST to any use case is extremely straightforward. That is the intended use of FAST!**
