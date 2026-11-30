@@ -1,0 +1,3 @@
+# Runtime dependencies of harness_core. boto3 ships with the Lambda Python
+# runtime, so it isn't listed here.
+pydantic>=2.7,<3

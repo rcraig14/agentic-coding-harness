@@ -6,6 +6,7 @@ import { AppConfig } from "./utils/config-manager"
 import { BackendConstruct } from "./backend-construct"
 import { AmplifyHostingConstruct } from "./amplify-hosting-construct"
 import { CognitoConstruct } from "./cognito-construct"
+import { HarnessConstruct } from "./harness-construct"
 
 export interface FastAmplifyStackProps extends cdk.StackProps {
   config: AppConfig
@@ -15,6 +16,7 @@ export class FastMainStack extends cdk.Stack {
   public readonly amplifyHosting: AmplifyHostingConstruct
   public readonly backend: BackendConstruct
   public readonly cognito: CognitoConstruct
+  public readonly harness: HarnessConstruct
 
   constructor(scope: Construct, id: string, props: FastAmplifyStackProps) {
     const description =
@@ -38,6 +40,10 @@ export class FastMainStack extends cdk.Stack {
       userPoolClientId: this.cognito.userPoolClientId,
       userPoolDomain: this.cognito.userPoolDomain,
       frontendUrl: this.amplifyHosting.amplifyUrl,
+    })
+
+    this.harness = new HarnessConstruct(this, `${id}-harness`, {
+      config: props.config,
     })
 
     // Outputs
@@ -81,6 +87,12 @@ export class FastMainStack extends cdk.Stack {
       value: this.backend.feedbackApiUrl,
       description: "Feedback API Gateway URL",
       exportName: `${props.config.stack_name_base}-FeedbackApiUrl`,
+    })
+
+    new cdk.CfnOutput(this, "HarnessTableName", {
+      value: this.harness.table.tableName,
+      description: "Harness DynamoDB table name",
+      exportName: `${props.config.stack_name_base}-HarnessTableName`,
     })
 
     new cdk.CfnOutput(this, "AmplifyConsoleUrl", {
