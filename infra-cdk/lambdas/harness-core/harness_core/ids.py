@@ -1,6 +1,3 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 """ID and timestamp helpers.
 
 IDs are ULIDs (https://github.com/ulid/spec): 26 Crockford base32 characters,

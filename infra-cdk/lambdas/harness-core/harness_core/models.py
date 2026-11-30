@@ -1,6 +1,3 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 """Domain models for the harness.
 
 Fields are snake_case in Python and camelCase on the wire and in DynamoDB
@@ -22,6 +19,11 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 
 from .ids import to_iso
+from .repo_coordinates import (
+    validate_branch_name,
+    validate_repo_name,
+    validate_repo_owner,
+)
 from .stages import Stage
 
 MAX_NAME_LENGTH = 200
@@ -29,11 +31,6 @@ MAX_TITLE_LENGTH = 300
 MAX_DESCRIPTION_LENGTH = 10_000
 MAX_REASON_LENGTH = 2_000
 MAX_BLOCKED_ON_LENGTH = 500
-
-# Repo coordinates. GitLab owners may be nested groups ("group/subgroup").
-REPO_NAME_PATTERN = r"^[A-Za-z0-9_.-]+$"
-REPO_OWNER_PATTERN = r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"
-BRANCH_PATTERN = r"^[A-Za-z0-9._/-]+$"
 
 ProviderName = Literal["github", "gitlab"]
 WorkItemType = Literal["feature", "bug"]
@@ -63,6 +60,15 @@ def _strip(value: str) -> str:
 
 
 Text = Annotated[str, AfterValidator(_strip)]
+RepoOwner = Annotated[
+    str, Field(min_length=1, max_length=200), AfterValidator(validate_repo_owner)
+]
+RepoName = Annotated[
+    str, Field(min_length=1, max_length=100), AfterValidator(validate_repo_name)
+]
+BranchName = Annotated[
+    str, Field(min_length=1, max_length=255), AfterValidator(validate_branch_name)
+]
 
 
 class HarnessModel(BaseModel):
@@ -100,11 +106,9 @@ class Repo(HarnessModel):
     repo_id: str
     project_id: str
     provider: ProviderName
-    owner: str = Field(..., min_length=1, max_length=200, pattern=REPO_OWNER_PATTERN)
-    name: str = Field(..., min_length=1, max_length=100, pattern=REPO_NAME_PATTERN)
-    default_branch: str = Field(
-        "main", min_length=1, max_length=255, pattern=BRANCH_PATTERN
-    )
+    owner: RepoOwner
+    name: RepoName
+    default_branch: BranchName = "main"
     url: str = ""
     created_by: Principal
     created_at: UtcDatetime

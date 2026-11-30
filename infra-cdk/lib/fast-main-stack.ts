@@ -42,7 +42,6 @@ export class FastMainStack extends cdk.Stack {
       frontendUrl: this.amplifyHosting.amplifyUrl,
     })
 
-    // Step 3: Harness data store (projects, repos, work items, stage events)
     this.harness = new HarnessConstruct(this, `${id}-harness`, {
       config: props.config,
     })

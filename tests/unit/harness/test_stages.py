@@ -1,12 +1,10 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
 """Every allowed and refused stage move."""
 
 import itertools
 
 import pytest
 from harness_core.stages import (
-    FORWARD_MOVES,
+    GATE_FOR_FORWARD_MOVE,
     INITIAL_STAGE,
     STAGE_ORDER,
     Gate,
@@ -53,7 +51,10 @@ def test_stage_order_and_initial_stage():
 
 
 def test_forward_move_table_matches_design():
-    assert FORWARD_MOVES == {(S.IDEATION, S.REQUIREMENTS): None, **EXPECTED_GATES}
+    assert GATE_FOR_FORWARD_MOVE == {
+        (S.IDEATION, S.REQUIREMENTS): None,
+        **EXPECTED_GATES,
+    }
 
 
 @pytest.mark.parametrize(("src", "dst"), ALL_PAIRS, ids=lambda s: s.value)

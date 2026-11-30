@@ -1,6 +1,3 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 """The work item stage machine.
 
 The backend owns this. A work item's stage only changes through a transition
@@ -49,9 +46,10 @@ STAGE_ORDER: tuple[Stage, ...] = tuple(Stage)
 
 INITIAL_STAGE = Stage.IDEATION
 
-# Forward moves, keyed by (from, to). None means the move needs no gate.
-FORWARD_MOVES: dict[tuple[Stage, Stage], Gate | None] = {
-    (Stage.IDEATION, Stage.REQUIREMENTS): None,
+NO_GATE = None
+
+GATE_FOR_FORWARD_MOVE: dict[tuple[Stage, Stage], Gate | None] = {
+    (Stage.IDEATION, Stage.REQUIREMENTS): NO_GATE,
     (Stage.REQUIREMENTS, Stage.FEASIBILITY): Gate.REQUIREMENTS,
     (Stage.FEASIBILITY, Stage.BREAKDOWN): Gate.FEASIBILITY,
     (Stage.BREAKDOWN, Stage.EXECUTION): Gate.BREAKDOWN,
@@ -140,7 +138,7 @@ def evaluate_transition(
             message=f"Moving back from '{current.value}' to '{target.value}'",
         )
 
-    if (current, target) not in FORWARD_MOVES:
+    if (current, target) not in GATE_FOR_FORWARD_MOVE:
         return TransitionDecision(
             outcome=TransitionOutcome.INVALID,
             from_stage=current,
@@ -151,8 +149,8 @@ def evaluate_transition(
             ),
         )
 
-    gate = FORWARD_MOVES[(current, target)]
-    if gate is not None and gate not in satisfied_gates:
+    gate = GATE_FOR_FORWARD_MOVE[(current, target)]
+    if gate is not NO_GATE and gate not in satisfied_gates:
         return TransitionDecision(
             outcome=TransitionOutcome.GATE_REQUIRED,
             from_stage=current,

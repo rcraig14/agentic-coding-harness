@@ -1,6 +1,3 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 """DynamoDB repository layer for the harness table.
 
 All reads and writes of harness entities go through ``HarnessRepository``.
@@ -53,7 +50,6 @@ from .stages import (
 
 M = TypeVar("M", bound=BaseModel)
 
-# Fields of a work item that PATCH may change. ``stage`` is deliberately absent.
 EDITABLE_ITEM_FIELDS = frozenset({"title", "description", "owner", "blocked_on"})
 EDITABLE_PROJECT_FIELDS = frozenset({"name", "description"})
 
@@ -100,18 +96,55 @@ def _encode_cursor(last_key: Mapping[str, dict] | None) -> str | None:
     return base64.urlsafe_b64encode(raw).decode()
 
 
-def _decode_cursor(cursor: str | None) -> dict[str, dict] | None:
+def _decode_cursor(
+    cursor: str | None,
+    *,
+    key_names: frozenset[str],
+    belongs_to_query: Callable[[dict[str, str]], bool],
+) -> dict[str, dict] | None:
+    """Turn a cursor from ``_encode_cursor`` back into an ``ExclusiveStartKey``.
+
+    Cursors come back from clients, so a tampered cursor, or one from another
+    query, must be refused here as a VALIDATION error rather than reach
+    DynamoDB and fail as a server error.
+
+    Args:
+        cursor: The cursor string, or None for the first page.
+        key_names: The exact attribute names the query's keys have.
+        belongs_to_query: Returns True if a decoded key could have come from
+            this query (right partition, right sort key prefix).
+
+    Returns:
+        The start key in DynamoDB format, or None for the first page.
+
+    Raises:
+        ValidationError: if the cursor isn't one this query produced.
+    """
     if not cursor:
         return None
+    invalid = ValidationError("Invalid pagination cursor")
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-        if not isinstance(data, dict) or not all(
-            isinstance(v, str) for v in data.values()
-        ):
-            raise ValueError("bad cursor shape")
-        return _to_ddb(data)
     except (ValueError, TypeError) as exc:
-        raise ValidationError("Invalid pagination cursor") from exc
+        raise invalid from exc
+    if (
+        not isinstance(data, dict)
+        or set(data) != key_names
+        or not all(isinstance(v, str) for v in data.values())
+        or not belongs_to_query(data)
+    ):
+        raise invalid
+    return _to_ddb(data)
+
+
+def _is_project_listing_key(key: dict[str, str]) -> bool:
+    project_id = key[keys.PK].removeprefix(keys.PROJECT_PREFIX)
+    return (
+        key[keys.PK].startswith(keys.PROJECT_PREFIX)
+        and key[keys.SK] == keys.META
+        and key[keys.GSI1PK] == keys.PROJECTS_GSI1PK
+        and key[keys.GSI1SK].endswith(f"#{project_id}")
+    )
 
 
 def _page_size(limit: int | None) -> int:
@@ -128,6 +161,20 @@ def _is_conditional_failure(exc: ClientError) -> bool:
 
 def _is_transaction_cancelled(exc: ClientError) -> bool:
     return exc.response["Error"]["Code"] == "TransactionCanceledException"
+
+
+def _condition_failed(cancellation_reason: Mapping[str, Any]) -> bool:
+    return cancellation_reason.get("Code") == "ConditionalCheckFailed"
+
+
+def _concurrent_write_conflict() -> ConflictError:
+    """For a transaction DynamoDB cancelled because another write got there first.
+
+    That's usually ``TransactionConflict``: another transaction touched one of
+    the same rows (every child write checks its project's row, so two writes
+    to one project can collide). Nothing was written, so retrying is safe.
+    """
+    return ConflictError("Another change was made at the same time; try again")
 
 
 class HarnessRepository:
@@ -148,8 +195,6 @@ class HarnessRepository:
         self.table_name = table_name
         self.client = client or boto3.client("dynamodb")
         self._clock = clock
-
-    # ------------------------------------------------------------------ helpers
 
     def _get(self, key: Mapping[str, str], consistent: bool = True) -> dict | None:
         response = self.client.get_item(
@@ -179,23 +224,26 @@ class HarnessRepository:
     def _transact(self, items: list[dict]) -> list[dict]:
         """Run a transaction, returning the cancellation reasons on failure.
 
-        Returns an empty list on success. On a cancelled transaction, returns
-        one reason dict per item (``{"Code": "None"}`` for the ones that
-        didn't fail). Other errors are re-raised.
+        Args:
+            items: The ``TransactItems`` to write.
+
+        Returns:
+            An empty list on success. If DynamoDB cancelled the transaction,
+            one reason per item, in order: ``{"Code": "None"}`` for items
+            that didn't cause it, ``ConditionalCheckFailed`` for a failed
+            condition, ``TransactionConflict`` for a clash with another write.
+
+        Raises:
+            ClientError: any other error, or a cancellation without reasons.
         """
         try:
             self.client.transact_write_items(TransactItems=items)
             return []
         except ClientError as exc:
-            if not _is_transaction_cancelled(exc):
-                raise
             reasons = exc.response.get("CancellationReasons")
-            if not reasons:
-                # Some SDKs/emulators only put the reasons in the message.
-                reasons = [{"Code": "Unknown"} for _ in items]
+            if not _is_transaction_cancelled(exc) or not reasons:
+                raise
             return reasons
-
-    # ----------------------------------------------------------------- projects
 
     def create_project(
         self, *, name: str, actor: Principal, description: str = ""
@@ -240,7 +288,11 @@ class HarnessRepository:
             "ExpressionAttributeValues": _to_ddb({":pk": keys.PROJECTS_GSI1PK}),
             "Limit": _page_size(limit),
         }
-        start = _decode_cursor(cursor)
+        start = _decode_cursor(
+            cursor,
+            key_names=frozenset({keys.PK, keys.SK, keys.GSI1PK, keys.GSI1SK}),
+            belongs_to_query=_is_project_listing_key,
+        )
         if start:
             kwargs["ExclusiveStartKey"] = start
         response = self.client.query(**kwargs)
@@ -300,8 +352,6 @@ class HarnessRepository:
             raise
         return updated
 
-    # -------------------------------------------------------------------- repos
-
     def list_repos(self, project_id: str) -> list[Repo]:
         rows = self._query_all(
             KeyConditionExpression="PK = :pk AND begins_with(SK, :prefix)",
@@ -322,8 +372,19 @@ class HarnessRepository:
         actor: Principal,
         default_branch: str | None = None,
     ) -> Repo:
-        """Link a repo to a project. Linking the same repo twice is a conflict."""
-        self.get_project(project_id)
+        """Link a repo to a project.
+
+        The same ``provider`` + ``owner/name`` (ignoring case) can only be
+        linked to a project once. That's enforced by a claim row written in
+        the same transaction as the repo, so two concurrent requests can't
+        both link it.
+
+        Raises:
+            ValidationError: bad coordinates.
+            NotFoundError: the project doesn't exist.
+            ConflictError: the repo is already linked, or a concurrent write
+                to the project cancelled this one.
+        """
         repo = _build(
             Repo,
             repo_id=new_ulid(),
@@ -335,57 +396,76 @@ class HarnessRepository:
             created_at=self._clock(),
             **({"default_branch": default_branch} if default_branch else {}),
         )
-        for existing in self.list_repos(project_id):
-            if (
-                existing.provider == repo.provider
-                and existing.full_name.lower() == repo.full_name.lower()
-            ):
-                raise ConflictError(
-                    f"{repo.provider} repo '{repo.full_name}' is already linked"
-                )
-
-        attrs = {
+        repo_row = {
             **keys.repo_key(project_id, repo.repo_id),
             "entity": "repo",
             **_entity_attrs(repo),
         }
+        name_claim_row = {
+            **self._repo_name_claim_key(repo),
+            "entity": "repo_name_claim",
+            "repoId": repo.repo_id,
+        }
         reasons = self._transact(
             [
                 self._project_exists_check(project_id),
+                self._put_new_op(repo_row),
+                self._put_new_op(name_claim_row),
+            ]
+        )
+        if reasons:
+            project_reason, _, name_claim_reason = reasons
+            if _condition_failed(project_reason):
+                raise NotFoundError(f"Project '{project_id}' not found")
+            if _condition_failed(name_claim_reason):
+                raise ConflictError(
+                    f"{repo.provider} repo '{repo.full_name}' is already linked"
+                )
+            raise _concurrent_write_conflict()
+        return repo
+
+    def unlink_repo(self, project_id: str, repo_id: str) -> None:
+        """Unlink a repo, releasing its name so it can be linked again.
+
+        Raises:
+            NotFoundError: the repo isn't linked to this project.
+            ConflictError: a concurrent write to the project cancelled this one.
+        """
+        not_found = NotFoundError(
+            f"Repo '{repo_id}' not found in project '{project_id}'"
+        )
+        raw = self._get(keys.repo_key(project_id, repo_id))
+        if raw is None:
+            raise not_found
+        repo = Repo(**raw)
+        reasons = self._transact(
+            [
                 {
-                    "Put": {
+                    "Delete": {
                         "TableName": self.table_name,
-                        "Item": _to_ddb(attrs),
-                        "ConditionExpression": "attribute_not_exists(PK)",
+                        "Key": _to_ddb(keys.repo_key(project_id, repo_id)),
+                        "ConditionExpression": "attribute_exists(PK)",
+                    }
+                },
+                {
+                    "Delete": {
+                        "TableName": self.table_name,
+                        "Key": _to_ddb(self._repo_name_claim_key(repo)),
                     }
                 },
             ]
         )
         if reasons:
-            raise NotFoundError(f"Project '{project_id}' not found")
-        return repo
-
-    def unlink_repo(self, project_id: str, repo_id: str) -> None:
-        try:
-            self.client.delete_item(
-                TableName=self.table_name,
-                Key=_to_ddb(keys.repo_key(project_id, repo_id)),
-                ConditionExpression="attribute_exists(PK)",
-            )
-        except ClientError as exc:
-            if _is_conditional_failure(exc):
-                raise NotFoundError(
-                    f"Repo '{repo_id}' not found in project '{project_id}'"
-                ) from exc
-            raise
-
-    # --------------------------------------------------------------- work items
+            repo_reason, _ = reasons
+            if _condition_failed(repo_reason):
+                raise not_found
+            raise _concurrent_write_conflict()
 
     def create_item(
         self,
         project_id: str,
         *,
-        type: str,  # noqa: A002 - mirrors the API field name
+        type: str,
         title: str,
         actor: Principal,
         description: str = "",
@@ -428,7 +508,10 @@ class HarnessRepository:
             ]
         )
         if reasons:
-            raise NotFoundError(f"Project '{project_id}' not found")
+            project_reason = reasons[0]
+            if _condition_failed(project_reason):
+                raise NotFoundError(f"Project '{project_id}' not found")
+            raise _concurrent_write_conflict()
         return item, event
 
     def get_item(self, project_id: str, item_id: str) -> WorkItem:
@@ -446,6 +529,7 @@ class HarnessRepository:
             ExpressionAttributeValues=_to_ddb(
                 {":pk": keys.project_pk(project_id), ":prefix": keys.ITEM_PREFIX}
             ),
+            ConsistentRead=True,
         )
         return [WorkItem(**r) for r in rows]
 
@@ -640,12 +724,15 @@ class HarnessRepository:
                         ":now": to_iso(now),
                     }
                 ),
-                "ReturnValuesOnConditionCheckFailure": "ALL_OLD",
             }
         }
         reasons = self._transact([update_op, self._put_event_op(event)])
         if reasons:
-            if self._get(keys.item_key(project_id, item_id)) is None:
+            item_reason = reasons[0]
+            if (
+                _condition_failed(item_reason)
+                and self._get(keys.item_key(project_id, item_id)) is None
+            ):
                 raise NotFoundError(
                     f"Work item '{item_id}' not found in project '{project_id}'"
                 )
@@ -663,54 +750,71 @@ class HarnessRepository:
         limit: int | None = None,
         cursor: str | None = None,
     ) -> tuple[list[StageEvent], str | None]:
-        """A work item's stage events, newest first, one page at a time."""
-        # Confirms the item belongs to this project before exposing its history.
+        """A work item's stage events, newest first, one page at a time.
+
+        Raises:
+            NotFoundError: the item doesn't exist in this project. Checked
+                first, so an item's history can't be read through the wrong
+                project.
+            ValidationError: a bad ``limit`` or ``cursor``.
+        """
         self.get_item(project_id, item_id)
+        item_partition = keys.item_pk(item_id)
         kwargs: dict[str, Any] = {
             "TableName": self.table_name,
             "KeyConditionExpression": "PK = :pk AND begins_with(SK, :prefix)",
             "ExpressionAttributeValues": _to_ddb(
-                {":pk": keys.item_pk(item_id), ":prefix": keys.EVENT_PREFIX}
+                {":pk": item_partition, ":prefix": keys.EVENT_PREFIX}
             ),
             "ScanIndexForward": False,
             "Limit": _page_size(limit),
         }
-        start = _decode_cursor(cursor)
+        start = _decode_cursor(
+            cursor,
+            key_names=frozenset({keys.PK, keys.SK}),
+            belongs_to_query=lambda key: (
+                key[keys.PK] == item_partition
+                and key[keys.SK].startswith(keys.EVENT_PREFIX)
+            ),
+        )
         if start:
             kwargs["ExclusiveStartKey"] = start
         response = self.client.query(**kwargs)
         events = [StageEvent(**_from_ddb(i)) for i in response.get("Items", [])]
         return events, _encode_cursor(response.get("LastEvaluatedKey"))
 
-    # ----------------------------------------------------------- write helpers
+    def _put_new_op(self, row: Mapping[str, Any]) -> dict:
+        return {
+            "Put": {
+                "TableName": self.table_name,
+                "Item": _to_ddb(row),
+                "ConditionExpression": "attribute_not_exists(PK)",
+            }
+        }
 
     def _put_item_op(self, item: WorkItem) -> dict:
-        attrs = {
-            **keys.item_key(item.project_id, item.item_id),
-            "entity": "item",
-            **_entity_attrs(item),
-        }
-        return {
-            "Put": {
-                "TableName": self.table_name,
-                "Item": _to_ddb(attrs),
-                "ConditionExpression": "attribute_not_exists(PK)",
+        return self._put_new_op(
+            {
+                **keys.item_key(item.project_id, item.item_id),
+                "entity": "item",
+                **_entity_attrs(item),
             }
-        }
+        )
 
     def _put_event_op(self, event: StageEvent) -> dict:
-        attrs = {
-            **keys.event_key(event.item_id, to_iso(event.at), event.event_id),
-            "entity": "stage_event",
-            **_entity_attrs(event),
-        }
-        return {
-            "Put": {
-                "TableName": self.table_name,
-                "Item": _to_ddb(attrs),
-                "ConditionExpression": "attribute_not_exists(PK)",
+        return self._put_new_op(
+            {
+                **keys.event_key(event.item_id, event.item_version),
+                "entity": "stage_event",
+                **_entity_attrs(event),
             }
-        }
+        )
+
+    @staticmethod
+    def _repo_name_claim_key(repo: Repo) -> dict[str, str]:
+        return keys.repo_name_claim_key(
+            repo.project_id, repo.provider, repo.owner, repo.name
+        )
 
     @staticmethod
     def _version_conflict(current: WorkItem, expected_version: int) -> ConflictError:

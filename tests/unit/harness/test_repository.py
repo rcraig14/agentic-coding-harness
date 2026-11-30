@@ -1,10 +1,11 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
 """HarnessRepository against moto's DynamoDB."""
 
+import base64
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from botocore.exceptions import ClientError
 from conftest import TABLE_NAME
 from harness_core import (
     ConflictError,
@@ -82,11 +83,33 @@ def test_list_projects_sorted_by_name_and_paginated(repo, alice):
     assert cursor2 is None
 
 
+def encode_cursor(key):
+    return base64.urlsafe_b64encode(json.dumps(key).encode()).decode()
+
+
 def test_list_projects_rejects_bad_cursor_and_limit(repo):
     with pytest.raises(ValidationError):
         repo.list_projects(cursor="not-a-cursor")
     with pytest.raises(ValidationError):
         repo.list_projects(limit=0)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        {"PK": "PROJECT#1", "SK": "META"},
+        {"PK": "PROJECT#1", "SK": "META", "GSI1PK": "PROJECTS"},
+        {"PK": "PROJECT#1", "SK": "META", "GSI1PK": "OTHER", "GSI1SK": "a#1"},
+        {"PK": "PROJECT#1", "SK": "ITEM#2", "GSI1PK": "PROJECTS", "GSI1SK": "a#1"},
+        {"PK": "ITEM#1", "SK": "META", "GSI1PK": "PROJECTS", "GSI1SK": "a#1"},
+        {"PK": "PROJECT#1", "SK": "META", "GSI1PK": "PROJECTS", "GSI1SK": "a#2"},
+        {"PK": "PROJECT#1", "SK": "META", "GSI1PK": "PROJECTS", "GSI1SK": 5},
+        {"PK": "ITEM#1", "SK": "EVENT#0000000001"},
+    ],
+)
+def test_list_projects_rejects_cursors_it_did_not_issue(repo, project, key):
+    with pytest.raises(ValidationError, match="cursor"):
+        repo.list_projects(cursor=encode_cursor(key))
 
 
 def test_update_project(repo, ddb, project):
@@ -139,8 +162,107 @@ def test_link_list_and_unlink_repos(repo, project, alice):
 def test_link_same_repo_twice_conflicts(repo, project, alice):
     kwargs = dict(provider="github", owner="org", name="api", actor=alice)
     repo.link_repo(project.project_id, **kwargs)
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError, match="already linked"):
         repo.link_repo(project.project_id, **{**kwargs, "name": "API"})
+    assert len(repo.list_repos(project.project_id)) == 1
+
+
+def test_duplicate_check_is_enforced_by_the_write(repo, ddb, project, alice):
+    """The claim row, not a read beforehand, stops a duplicate link.
+
+    The first link's claim row is the only thing the second link can see, so
+    if only a read-then-write check guarded this, it would not be refused.
+    """
+    first = repo.link_repo(
+        project.project_id, provider="github", owner="org", name="api", actor=alice
+    )
+    ddb.delete_item(
+        TableName=TABLE_NAME,
+        Key={
+            "PK": {"S": f"PROJECT#{project.project_id}"},
+            "SK": {"S": f"REPO#{first.repo_id}"},
+        },
+    )
+    with pytest.raises(ConflictError, match="already linked"):
+        repo.link_repo(
+            project.project_id, provider="github", owner="Org", name="api", actor=alice
+        )
+
+
+def test_unlinking_a_repo_frees_its_name(repo, ddb, project, alice):
+    kwargs = dict(provider="github", owner="org", name="api", actor=alice)
+    first = repo.link_repo(project.project_id, **kwargs)
+    repo.unlink_repo(project.project_id, first.repo_id)
+    remaining = [r["SK"]["S"] for r in raw_rows(ddb, f"PROJECT#{project.project_id}")]
+    assert remaining == ["META"]
+    second = repo.link_repo(project.project_id, **kwargs)
+    assert repo.list_repos(project.project_id) == [second]
+
+
+def test_same_repo_name_on_another_provider_is_allowed(repo, project, alice):
+    repo.link_repo(
+        project.project_id, provider="github", owner="org", name="api", actor=alice
+    )
+    repo.link_repo(
+        project.project_id, provider="gitlab", owner="org", name="api", actor=alice
+    )
+    assert len(repo.list_repos(project.project_id)) == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("owner", ".."),
+        ("owner", "."),
+        ("owner", "-org"),
+        ("owner", "group//sub"),
+        ("owner", "org/"),
+        ("name", ".."),
+        ("name", "bad name"),
+        ("name", "a#b"),
+        ("default_branch", "-oops"),
+        ("default_branch", "a..b"),
+        ("default_branch", "feature/"),
+        ("default_branch", "/feature"),
+        ("default_branch", "a//b"),
+        ("default_branch", "topic.lock"),
+        ("default_branch", "feature/x.lock"),
+        ("default_branch", ".hidden"),
+        ("default_branch", "feature/.hidden"),
+        ("default_branch", "ends-with."),
+        ("default_branch", "has space"),
+        ("default_branch", "at@{1}"),
+    ],
+)
+def test_unsafe_repo_coordinates_are_refused(repo, project, alice, field, value):
+    coordinates = {"owner": "org", "name": "api", "default_branch": "main"}
+    coordinates[field] = value
+    with pytest.raises(ValidationError):
+        repo.link_repo(
+            project.project_id, provider="github", actor=alice, **coordinates
+        )
+    assert repo.list_repos(project.project_id) == []
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "branch"),
+    [
+        ("org", "payments-api", "main"),
+        ("group/sub-group", "web.app", "release/2026.01"),
+        ("o_r.g", "-dash-first", "feature/JIRA-12_fix"),
+        ("org", ".github", "v1.2.3"),
+    ],
+)
+def test_valid_repo_coordinates_are_accepted(repo, project, alice, owner, name, branch):
+    linked = repo.link_repo(
+        project.project_id,
+        provider="gitlab",
+        owner=owner,
+        name=name,
+        default_branch=branch,
+        actor=alice,
+    )
+    assert linked.url == f"https://gitlab.com/{owner}/{name}"
 
 
 def test_link_repo_validates(repo, project, alice):
@@ -158,9 +280,68 @@ def test_link_repo_validates(repo, project, alice):
         )
 
 
-def test_link_repo_to_unknown_project(repo, alice):
+def test_link_repo_to_unknown_project(repo, ddb, alice):
     with pytest.raises(NotFoundError):
         repo.link_repo("nope", provider="github", owner="o", name="n", actor=alice)
+    assert ddb.scan(TableName=TABLE_NAME)["Count"] == 0
+
+
+def cancel_transactions_with(monkeypatch, repo, codes):
+    """Make every transaction fail the way DynamoDB cancels one."""
+
+    def cancelled(**_):
+        raise ClientError(
+            {
+                "Error": {"Code": "TransactionCanceledException", "Message": "x"},
+                "CancellationReasons": [{"Code": code} for code in codes],
+            },
+            "TransactWriteItems",
+        )
+
+    monkeypatch.setattr(repo.client, "transact_write_items", cancelled)
+
+
+def test_concurrent_write_while_linking_a_repo_is_a_conflict(
+    repo, project, alice, monkeypatch
+):
+    cancel_transactions_with(monkeypatch, repo, ["TransactionConflict", "None", "None"])
+    with pytest.raises(ConflictError, match="same time"):
+        repo.link_repo(
+            project.project_id, provider="github", owner="o", name="n", actor=alice
+        )
+
+
+def test_concurrent_write_while_creating_an_item_is_a_conflict(
+    repo, project, alice, monkeypatch
+):
+    cancel_transactions_with(monkeypatch, repo, ["TransactionConflict", "None", "None"])
+    with pytest.raises(ConflictError, match="same time"):
+        repo.create_item(project.project_id, type="bug", title="x", actor=alice)
+
+
+def test_concurrent_write_while_unlinking_is_a_conflict(
+    repo, project, alice, monkeypatch
+):
+    linked = repo.link_repo(
+        project.project_id, provider="github", owner="o", name="n", actor=alice
+    )
+    cancel_transactions_with(monkeypatch, repo, ["None", "TransactionConflict"])
+    with pytest.raises(ConflictError, match="same time"):
+        repo.unlink_repo(project.project_id, linked.repo_id)
+
+
+def test_concurrent_write_during_a_transition_is_a_conflict(
+    repo, project, item, alice, monkeypatch
+):
+    cancel_transactions_with(monkeypatch, repo, ["TransactionConflict", "None"])
+    with pytest.raises(ConflictError):
+        repo.transition(
+            project.project_id,
+            item.item_id,
+            to="requirements",
+            expected_version=1,
+            actor=alice,
+        )
 
 
 # -------------------------------------------------------------- work items
@@ -335,14 +516,13 @@ def test_transition_event_keys(repo, ddb, project, item, bob):
     )
     rows = raw_rows(ddb, f"ITEM#{item.item_id}")
     sks = sorted(r["SK"]["S"] for r in rows)
-    assert len(sks) == 2
-    assert all(sk.startswith("EVENT#") for sk in sks)
-    assert sks[-1].endswith(f"#{event.event_id}")
-    (row,) = [r for r in rows if r["SK"]["S"] == sks[-1]]
+    assert sks == ["EVENT#0000000001", "EVENT#0000000002"]
+    (row,) = [r for r in rows if r["SK"]["S"] == "EVENT#0000000002"]
+    assert row["eventId"] == {"S": event.event_id}
     assert row["from"] == {"S": "ideation"}
     assert row["to"] == {"S": "requirements"}
     assert row["entity"] == {"S": "stage_event"}
-    assert "reason" not in row  # optional and not given
+    assert "reason" not in row
 
 
 def test_stale_expected_version_fails(repo, project, item, alice):
@@ -605,6 +785,49 @@ def test_history_is_newest_first_and_paginated(ddb, project, alice):
     assert [e.item_version for e in events] == [4, 3, 2, 1]
     assert [e.at for e in events] == sorted((e.at for e in events), reverse=True)
     assert events[-1].from_stage is None
+
+
+def test_history_order_does_not_depend_on_the_clock(ddb, project, alice):
+    """Events in the same millisecond, or from a clock that runs behind,
+    still come back newest first."""
+    frozen = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = iter([frozen, frozen, frozen - timedelta(seconds=5)])
+    repo = HarnessRepository(TABLE_NAME, client=ddb, clock=lambda: next(times))
+    item, _ = repo.create_item(project.project_id, type="bug", title="x", actor=alice)
+    for version, (target, reason) in enumerate(
+        [("requirements", None), ("ideation", "back")], start=1
+    ):
+        repo.transition(
+            project.project_id,
+            item.item_id,
+            to=target,
+            expected_version=version,
+            actor=alice,
+            reason=reason,
+        )
+    history, _ = repo.list_history(project.project_id, item.item_id)
+    assert [e.item_version for e in history] == [3, 2, 1]
+
+
+def test_list_history_rejects_cursors_it_did_not_issue(repo, project, item, alice):
+    other, _ = repo.create_item(
+        project.project_id, type="bug", title="other", actor=alice
+    )
+    for key in [
+        {"PK": f"ITEM#{other.item_id}", "SK": "EVENT#0000000001"},
+        {"PK": f"ITEM#{item.item_id}", "SK": "META"},
+        {"PK": f"ITEM#{item.item_id}"},
+        {
+            "PK": f"PROJECT#{project.project_id}",
+            "SK": "META",
+            "GSI1PK": "PROJECTS",
+            "GSI1SK": f"payments#{project.project_id}",
+        },
+    ]:
+        with pytest.raises(ValidationError, match="cursor"):
+            repo.list_history(
+                project.project_id, item.item_id, cursor=encode_cursor(key)
+            )
 
 
 def test_principal_types(repo, project):

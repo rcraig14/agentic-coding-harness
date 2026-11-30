@@ -1,6 +1,3 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 """Domain core shared by the harness Lambdas.
 
 - ``models``: pydantic models for Project, Repo, WorkItem and StageEvent

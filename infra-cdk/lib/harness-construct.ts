@@ -35,12 +35,11 @@ export class HarnessConstruct extends Construct {
         pointInTimeRecoveryEnabled: true,
       },
       encryption: dynamodb.TableEncryption.AWS_MANAGED,
-      // Matches the rest of the template (feedback table, user pool). Change to
-      // RETAIN before putting real project data in it.
+      // DESTROY matches the rest of the template, so a dev stack tears down
+      // cleanly. Switch to RETAIN before it holds real project data.
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     })
 
-    // GSI1: list all projects by name (GSI1PK=PROJECTS, GSI1SK=<lower(name)>#<id>)
     this.table.addGlobalSecondaryIndex({
       indexName: HarnessConstruct.GSI1_NAME,
       partitionKey: { name: "GSI1PK", type: dynamodb.AttributeType.STRING },

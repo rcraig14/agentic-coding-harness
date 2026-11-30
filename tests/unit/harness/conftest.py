@@ -1,5 +1,3 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
 """Fixtures for the harness_core tests.
 
 harness_core lives at infra-cdk/lambdas/harness-core (it's packaged next to

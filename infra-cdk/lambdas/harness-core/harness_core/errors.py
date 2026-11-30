@@ -1,6 +1,3 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 """Typed errors raised by the harness core.
 
 Each carries the API error ``code`` and HTTP ``status`` it maps to, so the API
